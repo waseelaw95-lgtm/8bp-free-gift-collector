@@ -3,6 +3,25 @@ import puppeteer from "puppeteer";
 import { logger } from "./logger.js";
 import { makeRewardData } from "./utils.js";
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Finds a visible button whose trimmed text matches `re`.
+ */
+const waitForButton = async (page, re, timeout) => {
+  const handle = await page.waitForFunction(
+    (src) => {
+      const rx = new RegExp(src, "i");
+      return [...document.querySelectorAll("button")].find(
+        (b) => rx.test(b.innerText.trim()) && b.offsetParent !== null
+      );
+    },
+    { timeout },
+    re.source
+  );
+  return handle.asElement();
+};
+
 /**
  *
  * @param {string} userUniqueID
@@ -10,102 +29,75 @@ import { makeRewardData } from "./utils.js";
  *
  */
 export const collectRewards = async (userUniqueID) => {
-  const pageUrl = "https://8ballpool.com/en/shop";
-  const delay = 100;
+  const pageUrl = "https://8ballpool.com/shop";
+  const TIMEOUT = 30000;
   const BROWSER_ARGS = ["--no-sandbox", "--disable-setuid-sandbox"];
-  const TIMEOUT = 15000;
 
   logger("debug", "🚀 Launching browser...");
-  const browser = await puppeteer.launch({
-    headless: true,
-    slowMo: delay,
-    args: BROWSER_ARGS,
-  });
+  const browser = await puppeteer.launch({ headless: true, args: BROWSER_ARGS });
   const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 900 });
   await page.setUserAgent(
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/102.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   );
 
   logger("info", `🌐 Navigating to ${pageUrl}`);
   await page.goto(pageUrl, { waitUntil: "networkidle2" });
-  logger("debug", `✅ Navigation complete, waiting for login button.`);
 
-  const LOGIN_SELECTOR = 'xpath//html/body/div[1]/div/div[1]/div/div[2]/header/div[3]/div/button[1]';
-  logger("debug", `⏳ Waiting for selector: ${LOGIN_SELECTOR} (Timeout: ${TIMEOUT}ms)`);
-  
-  const loginButton = await page.waitForSelector(
-    LOGIN_SELECTOR,
-    { visible: true, timeout: TIMEOUT }
-  );
+  logger("debug", "⏳ Waiting for Login button");
+  const loginButton = await waitForButton(page, /^login$/, TIMEOUT);
+  await loginButton.click();
 
-  if (loginButton) {
-    logger("debug", "🔍 Login button found, clicking.");
-    await loginButton.click();
-    
-    // Campo de Input
-    const INPUT_ID_SELECTOR = 'xpath//html/body/div[1]/div/div[2]/div/div[2]/div/div/div/div/form/div[2]/div[1]/input';
-    logger("debug", `⏳ Waiting for input selector: ${INPUT_ID_SELECTOR} (Timeout: ${TIMEOUT}ms)`);
-    
-    await page.waitForSelector(INPUT_ID_SELECTOR, { visible: true, timeout: TIMEOUT });
-    
-    await page.type(INPUT_ID_SELECTOR, userUniqueID, {
-      delay,
+  const INPUT = 'input[placeholder*="Unique ID" i]';
+  await page.waitForSelector(INPUT, { visible: true, timeout: TIMEOUT });
+  await page.type(INPUT, userUniqueID, { delay: 50 });
+
+  const goButton = await waitForButton(page, /^go$/, TIMEOUT);
+  await goButton.click();
+
+  await waitForButton(page, /^logout$/, TIMEOUT).catch(() => null);
+  await sleep(4000);
+  logger("success", "✅ User logged in.");
+
+  // Every free gift has a button reading "Claim" (or "Claimed" once taken today).
+  const describe = (btn) =>
+    btn.evaluate((b) => {
+      let card = b;
+      for (let i = 0; i < 6 && card.parentElement; i++) {
+        card = card.parentElement;
+        if (card.querySelector("img")) break;
+      }
+      const img = card.querySelector("img");
+      const lines = card.innerText.split("\n").map((s) => s.trim()).filter(Boolean);
+      const name = lines.find((l) => !/^(claim|claimed|x?\d[\d.,]*[km]?)$/i.test(l) && !/new reward/i.test(l)) || "Free gift";
+      const qty = lines.find((l) => /^x?\d[\d.,]*[km]?$/i.test(l)) || "";
+      return { src: img ? img.getAttribute("src") : "", name, qty, text: b.innerText.trim() };
     });
-    
-    // ATUALIZADO: Usando o novo XPath absoluto para o botão "Go"
-    const GO_SELECTOR = 'xpath//html/body/div[1]/div/div[2]/div/div[2]/div/div/div/div/form/div[2]/div[2]/button';
-    logger("debug", `⏳ Waiting for selector: ${GO_SELECTOR}`);
-    
-    const goButton = await page.waitForSelector(
-      GO_SELECTOR,
-      { visible: true, timeout: TIMEOUT }
-    );
-    await goButton.click();
-    logger("success", "✅ User logged in.");
-  } else {
-    logger("error", "❌ Login button not found.");
-    throw new Error("Unable to login.");
-  }
 
-  let rewards = [];
-  const PRODUCTS_SELECTOR = ".product-list-item";
-  logger("debug", `🔍 Searching for products with selector: ${PRODUCTS_SELECTOR}`);
-  const products = await page.$$(PRODUCTS_SELECTOR);
-  const N = products.length;
-
-  logger("info", `💡 ${N} products found.`);
-
-  for (const [index, product] of products.entries()) {
-    logger("debug", `➡️ Processing product [${index + 1}/${N}]`);
-    
-    const priceButton = await product.$("button");
-    const price = await priceButton.evaluate((el) =>
-      el.textContent.trim().toUpperCase()
-    );
-
-    const imageElement = await product.$("img");
-    const imageSrc = await imageElement.evaluate((i) => i.getAttribute("src"));
-
-    const nameElement = await product.$("h3");
-    const name = await nameElement.evaluate((el) => el.textContent.trim());
-
-    const quantityElement = await product.$(".amount-text");
-
-    let quantity = "";
-    if (quantityElement) {
-      quantity = await quantityElement.evaluate((el) => el.textContent.trim());
+  const rewards = [];
+  const seen = new Set();
+  for (let round = 0; round < 10; round++) {
+    const buttons = await page.$$("button");
+    let clicked = false;
+    for (const btn of buttons) {
+      const info = await describe(btn);
+      if (!/^claim(ed)?$/i.test(info.text)) continue;
+      const key = info.name + info.src;
+      if (!seen.has(key)) {
+        seen.add(key);
+        rewards.push(makeRewardData(info.src, info.name, info.qty));
+      }
+      if (/^claim$/i.test(info.text)) {
+        logger("info", `⏳ Claiming: ${info.name}`);
+        await btn.evaluate((b) => b.scrollIntoView({ block: "center" }));
+        await btn.click();
+        await sleep(3000);
+        logger("success", `🎉 Claimed: ${info.name}`);
+        clicked = true;
+        break; // page re-renders after a claim; rescan
+      }
     }
-
-    logger("info", `🚲 [${index + 1}/${N}] ${price} ${name}`);
-
-    if (price.toUpperCase() === "FREE" || price.toUpperCase() === "CLAIMED") {
-      logger("info", `⏳ Claiming: [${index + 1}/${N}]`);
-      await priceButton.click();
-      rewards.push(makeRewardData(imageSrc, name, quantity));
-      logger("success", `🎉 Claimed: [${index + 1}/${N}]`);
-    } else {
-      logger("debug", `💰 Product [${index + 1}/${N}] skipped. Price: ${price}`);
-    }
+    if (!clicked) break;
   }
 
   await browser.close();
